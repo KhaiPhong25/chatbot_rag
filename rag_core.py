@@ -423,8 +423,22 @@ def get_llm(model_name: str) -> ChatOpenAI:
 
 
 def get_session_history(session_id: str) -> FileChatMessageHistory:
-    """Lấy lịch sử hội thoại từ file json."""
-    return FileChatMessageHistory(CHAT_HISTORY_FILE)
+    """Lấy lịch sử hội thoại từ file json (tự khôi phục nếu file rỗng hoặc lỗi JSON)."""
+    history_path = Path(CHAT_HISTORY_FILE)
+    history_path.parent.mkdir(parents=True, exist_ok=True)
+    if history_path.exists():
+        try:
+            raw = history_path.read_text(encoding="utf-8").strip()
+            parsed = json.loads(raw) if raw else None
+            if not isinstance(parsed, list):
+                history_path.write_text("[]", encoding="utf-8")
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            history_path.write_text("[]", encoding="utf-8")
+    return FileChatMessageHistory(
+        str(history_path),
+        encoding="utf-8",
+        ensure_ascii=False,
+    )
 
 
 def format_context_with_citations(docs: list[Document]) -> str:
@@ -532,12 +546,27 @@ def invoke_with_fallback(
 # 10. STREAM VỚI FALLBACK (Streaming output + Trả về Source Documents)
 # =============================================================================
 
+def _extract_chunk_text(content) -> str:
+    """Trích xuất chuỗi văn bản từ nội dung chunk stream (bỏ qua None/metadata)."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and item.get("type") == "text":
+                parts.append(item.get("text", ""))
+        return "".join(parts)
+    return ""
+
+
 def stream_with_fallback(
     question: str,
     retriever: EnsembleRetriever,
     session_id: str = "default_user",
     preferred_models: list[str] | None = None,
-    top_k_rerank: int = 4,
+    top_k_rerank: int = 5,
 ) -> Iterator[tuple[str, str, list[Document]]]:
     """
     Generator: stream từng token câu trả lời kèm danh sách nguồn trích dẫn.
@@ -574,7 +603,9 @@ def stream_with_fallback(
             full_response = ""
 
             for chunk in llm.stream(messages):
-                token = chunk.content
+                token = _extract_chunk_text(getattr(chunk, "content", ""))
+                if not token:
+                    continue
                 full_response += token
                 yield token, model_name, source_docs
 
